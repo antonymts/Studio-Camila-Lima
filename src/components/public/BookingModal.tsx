@@ -17,6 +17,7 @@ import {
 import confetti from 'canvas-confetti';
 import { Service, BusinessHours, BlockedSlot, Appointment, StudioProfile } from '../../types';
 import { getAvailableSlots, formatDateBR, formatTimeInterval, TimeSlot } from '../../utils/timeSlots';
+import { getAppointmentDateTimeMaceio, getAppointmentDiffHours } from '../../utils/calendar';
 import {
   createAppointmentTransaction,
   getAppointmentsByDate,
@@ -161,15 +162,38 @@ export const BookingModal: React.FC<BookingModalProps> = ({
       const clientApps = await getAppointmentsByClientPhone(clientWhatsapp);
       const inputNormPhone = normalizePhone(clientWhatsapp);
 
-      const activeMatch = clientApps.find((a) => {
-        if (a.status === 'cancelled' || a.status === 'denied' || a.status === 'rescheduled') {
+      // Filter only upcoming, active appointments strictly in the future for this phone
+      const upcomingApps = clientApps.filter((a) => {
+        // Exclude cancelled, denied, rescheduled, or completed appointments
+        if (
+          a.status === 'cancelled' ||
+          a.status === 'denied' ||
+          a.status === 'rescheduled' ||
+          a.status === 'completed'
+        ) {
           return false;
         }
+
         const aPhoneNorm = normalizePhone(a.clientWhatsapp);
-        return aPhoneNorm === inputNormPhone;
+        if (aPhoneNorm !== inputNormPhone) {
+          return false;
+        }
+
+        // Compare complete date and time in America/Maceio (UTC-3)
+        const diffHours = getAppointmentDiffHours(a);
+        // Only consider appointments that are strictly in the future (diffHours > 0)
+        return diffHours > 0;
       });
 
-      if (activeMatch) {
+      if (upcomingApps.length > 0) {
+        // Sort by earliest upcoming date/time
+        upcomingApps.sort((a, b) => {
+          const timeA = getAppointmentDateTimeMaceio(a.date, a.time).getTime();
+          const timeB = getAppointmentDateTimeMaceio(b.date, b.time).getTime();
+          return timeA - timeB;
+        });
+
+        const activeMatch = upcomingApps[0];
         setExistingAppointment(activeMatch);
         setShowExistingAlert(true);
       } else {
@@ -187,12 +211,11 @@ export const BookingModal: React.FC<BookingModalProps> = ({
   const handleProceedWithReschedule = () => {
     if (!existingAppointment) return;
 
-    // Calculate 12-hour difference from original appointment time
-    const appDateTime = new Date(`${existingAppointment.date}T${existingAppointment.time}:00`);
-    const diffMs = appDateTime.getTime() - Date.now();
-    const diffHours = diffMs / (1000 * 60 * 60);
+    // Calculate difference in hours from appointment in America/Maceio (UTC-3)
+    const diffHours = getAppointmentDiffHours(existingAppointment);
 
-    if (diffHours < 12) {
+    // If appointment is in the future and less than 12 hours away, block rescheduling
+    if (diffHours > 0 && diffHours < 12) {
       setBlocked12Hours(true);
     } else {
       setShowExistingAlert(false);

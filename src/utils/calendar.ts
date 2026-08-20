@@ -1,19 +1,29 @@
 import { Appointment, StudioProfile } from '../types';
 import { formatDateBR } from './timeSlots';
 
+// Helper to convert date YYYY-MM-DD and time HH:mm in America/Maceio (UTC-3) to a UTC Date object
+export function getAppointmentDateTimeMaceio(dateStr: string, timeStr: string): Date {
+  const [year, month, day] = dateStr.split('-').map(Number);
+  const [startHour, startMin] = timeStr.split(':').map(Number);
+  // America/Maceio is UTC-3 (UTC time = local hour + 3)
+  return new Date(Date.UTC(year, month - 1, day, startHour + 3, startMin || 0, 0));
+}
+
+// Calculate the difference in hours between an appointment date/time (America/Maceio UTC-3) and now
+export function getAppointmentDiffHours(app: Appointment): number {
+  const appDate = getAppointmentDateTimeMaceio(app.date, app.time);
+  const diffMs = appDate.getTime() - Date.now();
+  return diffMs / (1000 * 60 * 60);
+}
+
 // Helper to format local date string YYYY-MM-DD and time HH:mm into ISO strings and ICS formats
 export function getAppointmentDateTimeRange(app: Appointment) {
-  const [year, month, day] = app.date.split('-').map(Number);
-  const [startHour, startMin] = app.time.split(':').map(Number);
-
-  // Parse start time (in local Maceió time)
-  const startDate = new Date(year, month - 1, day, startHour, startMin, 0);
+  const startDate = getAppointmentDateTimeMaceio(app.date, app.time);
 
   // Parse end time (using app.endTime or durationMinutes)
   let endDate: Date;
   if (app.endTime) {
-    const [endHour, endMin] = app.endTime.split(':').map(Number);
-    endDate = new Date(year, month - 1, day, endHour, endMin, 0);
+    endDate = getAppointmentDateTimeMaceio(app.date, app.endTime);
   } else {
     endDate = new Date(startDate.getTime() + (app.durationMinutes || 60) * 60 * 1000);
   }

@@ -26,6 +26,7 @@ import {
   Loader2,
   Download,
   Mail,
+  Copy,
 } from 'lucide-react';
 import { useAuth } from '../../hooks/useAuth';
 import { getGoogleCalendarUrl, downloadICSFile } from '../../utils/calendar';
@@ -168,17 +169,37 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onClose, onRefreshPublic
     app: Appointment | null;
   }>({ isOpen: false, type: 'cancelled', app: null });
 
-  const handleStatusChange = async (id: string, status: AppointmentStatus) => {
-    await updateAppointmentStatus(id, status);
-    setAppointments((prev) => prev.map((a) => (a.id === id ? { ...a, status } : a)));
+  // Completion modal state with post-service care guidelines
+  const [completedModal, setCompletedModal] = useState<{
+    isOpen: boolean;
+    app: Appointment | null;
+  }>({ isOpen: false, app: null });
+  const [copiedCareText, setCopiedCareText] = useState<boolean>(false);
 
-    const app = appointments.find((a) => a.id === id);
-    if (app && (status === 'cancelled' || status === 'denied')) {
-      setNotifyModal({
-        isOpen: true,
-        type: status,
-        app: { ...app, status },
-      });
+  const handleStatusChange = async (id: string, status: AppointmentStatus) => {
+    try {
+      await updateAppointmentStatus(id, status);
+      setAppointments((prev) => prev.map((a) => (a.id === id ? { ...a, status } : a)));
+
+      const app = appointments.find((a) => a.id === id);
+      if (app) {
+        if (status === 'cancelled' || status === 'denied') {
+          setNotifyModal({
+            isOpen: true,
+            type: status,
+            app: { ...app, status },
+          });
+        } else if (status === 'completed') {
+          setCompletedModal({
+            isOpen: true,
+            app: { ...app, status },
+          });
+          setCopiedCareText(false);
+        }
+      }
+    } catch (err) {
+      console.error('Error updating appointment status:', err);
+      alert('Erro ao atualizar o status do agendamento.');
     }
   };
 
@@ -515,6 +536,93 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onClose, onRefreshPublic
 
   const getDeniedWhatsappMessage = (app: Appointment) => {
     return `Olá, ${app.clientName}! 💕\nAqui é do Studio Camila Lima! Entramos em contato para informar que, infelizmente, não foi possível confirmar o seu agendamento. 😔\n\n💅 Serviço solicitado: ${app.serviceTitle}\n📅 Data: ${formatDateBR(app.date)}\n⏰ Horário solicitado: ${app.time}\n\nPedimos desculpas pelo inconveniente! Você pode acessar nosso site novamente para escolher outro horário disponível ou, se preferir, falar conosco por aqui. 💖`;
+  };
+
+  // Helper function to get post-care instructions based on service
+  const getCompletedCareInfo = (app: Appointment) => {
+    const title = (app.serviceTitle || '').toLowerCase();
+    const matchedService = services.find(
+      (s) => s.id === app.serviceId || s.title.toLowerCase() === title
+    );
+    const category = (matchedService?.category || '').toLowerCase();
+
+    // Normalizing accents for reliable identification
+    const normalize = (str: string) =>
+      str.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+
+    const normTitle = normalize(title);
+    const normCategory = normalize(category);
+
+    const isBanho = normTitle.includes('banho') || normCategory.includes('banho');
+    const isEsmaltacao = normTitle.includes('esmalta') || normCategory.includes('esmalta');
+
+    if (isBanho) {
+      const careTitle = '💅 Cuidados com o banho em gel:';
+      const items = [
+        'Evite usar as unhas como ferramentas para abrir, raspar ou puxar objetos.',
+        'Evite impactos e excesso de pressão sobre as unhas.',
+        'Utilize luvas ao lidar com produtos de limpeza ou químicos.',
+        'Não tente arrancar ou remover o gel em casa.',
+        'Mantenha as unhas limpas e secas.',
+        'Faça a manutenção no período recomendado pelo Studio para preservar a durabilidade do serviço.',
+      ];
+      const footer =
+        'Esses cuidados ajudam a evitar descolamentos, quebras e prolongam a durabilidade do banho em gel. 💖';
+      const fullText = `✨ Atendimento concluído!\n\nO atendimento de ${app.clientName} foi marcado como concluído com sucesso.\n\n${careTitle}\n${items.map((i) => `• ${i}`).join('\n')}\n\n${footer}`;
+
+      return {
+        serviceType: 'banho',
+        careTitle,
+        items,
+        footer,
+        fullText,
+      };
+    }
+
+    if (isEsmaltacao) {
+      const careTitle = '💅 Cuidados com a esmaltação em gel:';
+      const items = [
+        'Evite usar as unhas como ferramentas.',
+        'Evite impactos e atritos excessivos nas pontas das unhas.',
+        'Utilize luvas ao entrar em contato com produtos de limpeza ou químicos.',
+        'Não descasque, puxe ou tente remover a esmaltação em casa.',
+        'Mantenha as unhas limpas e secas.',
+        'Caso queira remover o produto, procure o Studio para realizar a remoção adequada.',
+      ];
+      const footer =
+        'Esses cuidados ajudam a evitar descascamentos e prolongam a durabilidade da esmaltação em gel. 💖';
+      const fullText = `✨ Atendimento concluído!\n\nO atendimento de ${app.clientName} foi marcado como concluído com sucesso.\n\n${careTitle}\n${items.map((i) => `• ${i}`).join('\n')}\n\n${footer}`;
+
+      return {
+        serviceType: 'esmaltacao',
+        careTitle,
+        items,
+        footer,
+        fullText,
+      };
+    }
+
+    // Default / Alongamento em Gel
+    const careTitle = '💅 Cuidados com seu alongamento em gel:';
+    const items = [
+      'Evite usar as unhas como ferramentas para abrir, raspar ou puxar objetos.',
+      'Evite bater ou forçar as unhas, principalmente nas pontas.',
+      'Utilize luvas ao entrar em contato frequente com produtos de limpeza ou químicos.',
+      'Evite arrancar, cortar ou tentar remover o alongamento em casa.',
+      'Mantenha as unhas limpas e secas.',
+      'Não pule as manutenções recomendadas pelo Studio para preservar a estrutura e a durabilidade do alongamento.',
+    ];
+    const footer =
+      'Seguindo esses cuidados, você ajuda a manter suas unhas bonitas e o alongamento por mais tempo. 💖';
+    const fullText = `✨ Atendimento concluído!\n\nO atendimento de ${app.clientName} foi marcado como concluído com sucesso.\n\n${careTitle}\n${items.map((i) => `• ${i}`).join('\n')}\n\n${footer}`;
+
+    return {
+      serviceType: 'alongamento',
+      careTitle,
+      items,
+      footer,
+      fullText,
+    };
   };
 
   // Open WhatsApp Client link
@@ -1914,6 +2022,114 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onClose, onRefreshPublic
         </div>
       )}
 
+
+      {/* POST-SERVICE CARE GUIDELINES MODAL FOR COMPLETED APPOINTMENTS */}
+      {completedModal.isOpen && completedModal.app && (() => {
+        const careInfo = getCompletedCareInfo(completedModal.app);
+        return (
+          <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4 animate-in fade-in duration-200">
+            <div className="bg-white rounded-3xl p-6 max-w-lg w-full shadow-2xl border border-rose-100 space-y-4 max-h-[90vh] overflow-y-auto">
+              <div className="flex items-center justify-between pb-3 border-b border-rose-100">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-10 h-10 rounded-2xl bg-emerald-100 flex items-center justify-center text-emerald-700 shrink-0">
+                    <CheckCircle2 className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h4 className="font-serif font-bold text-rose-950 text-base">
+                      Atendimento Concluído!
+                    </h4>
+                    <p className="text-[11px] text-rose-700 font-medium">
+                      Orientações de cuidados e durabilidade
+                    </p>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCompletedModal({ isOpen: false, app: null });
+                    setCopiedCareText(false);
+                  }}
+                  className="p-1.5 rounded-xl text-rose-400 hover:text-rose-700 hover:bg-rose-50 transition-colors"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              {/* Formatted display matching user requirements */}
+              <div className="bg-gradient-to-br from-rose-50/80 to-pink-50/50 p-4 sm:p-5 rounded-2xl border border-rose-100/80 text-xs text-rose-950 space-y-3 shadow-xs">
+                <div className="space-y-1">
+                  <p className="font-bold text-rose-950 text-sm flex items-center gap-1.5">
+                    ✨ Atendimento concluído!
+                  </p>
+                  <p className="text-rose-800">
+                    O atendimento de <span className="font-bold text-rose-950">{completedModal.app.clientName}</span> foi marcado como concluído com sucesso.
+                  </p>
+                </div>
+
+                <div className="pt-2 border-t border-rose-200/60 space-y-2">
+                  <p className="font-bold text-rose-950 text-xs sm:text-sm">
+                    {careInfo.careTitle}
+                  </p>
+                  <ul className="space-y-1.5 pl-1 text-rose-900 leading-relaxed text-xs">
+                    {careInfo.items.map((item, idx) => (
+                      <li key={idx} className="flex items-start gap-1.5">
+                        <span className="text-rose-500 font-bold shrink-0">•</span>
+                        <span>{item}</span>
+                      </li>
+                    ))}
+                  </ul>
+                  <p className="pt-2 text-rose-800 font-medium text-xs">
+                    {careInfo.footer}
+                  </p>
+                </div>
+              </div>
+
+              {/* Action Buttons */}
+              <div className="flex flex-col sm:flex-row items-center gap-2 pt-2 border-t border-rose-100">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(careInfo.fullText);
+                      setCopiedCareText(true);
+                      setTimeout(() => setCopiedCareText(false), 2500);
+                    } catch (e) {
+                      console.error('Failed to copy text:', e);
+                    }
+                  }}
+                  className="w-full sm:w-auto px-4 py-2.5 rounded-full border border-rose-200 hover:border-rose-300 text-rose-900 text-xs font-semibold hover:bg-rose-50 flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                >
+                  <Copy className="w-3.5 h-3.5 text-rose-700" />
+                  <span>{copiedCareText ? 'Copiado!' : 'Copiar Mensagem'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    openClientWhatsapp(completedModal.app!, careInfo.fullText);
+                  }}
+                  className="w-full sm:w-auto px-4 py-2.5 rounded-full bg-[#25D366] hover:bg-emerald-600 text-white text-xs font-bold flex items-center justify-center gap-1.5 shadow-sm transition-colors cursor-pointer"
+                >
+                  <MessageSquare className="w-4 h-4" />
+                  <span>Enviar Cuidados no WhatsApp</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCompletedModal({ isOpen: false, app: null });
+                    setCopiedCareText(false);
+                  }}
+                  className="w-full sm:flex-1 py-2.5 rounded-full bg-rose-900 hover:bg-rose-950 text-white text-xs font-bold transition-colors cursor-pointer text-center"
+                >
+                  Fechar
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* WHATSAPP NOTIFICATION MODAL FOR CANCELLED / DENIED APPOINTMENTS */}
       {notifyModal.isOpen && notifyModal.app && (
