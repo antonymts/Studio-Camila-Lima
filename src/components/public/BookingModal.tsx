@@ -20,7 +20,8 @@ import { getAvailableSlots, formatDateBR, formatTimeInterval, TimeSlot } from '.
 import { getAppointmentDateTimeMaceio, getAppointmentDiffHours } from '../../utils/calendar';
 import {
   createAppointmentTransaction,
-  getAppointmentsByDate,
+  subscribeAppointmentsByDate,
+  subscribeBlockedSlots,
   getAppointmentsByClientPhone,
   updateAppointmentStatus,
   normalizePhone,
@@ -56,9 +57,36 @@ export const BookingModal: React.FC<BookingModalProps> = ({
   const [notes, setNotes] = useState<string>('');
 
   const [loadingSlots, setLoadingSlots] = useState<boolean>(false);
+  const [dateAppointments, setDateAppointments] = useState<Appointment[]>([]);
+  const [liveBlockedSlots, setLiveBlockedSlots] = useState<BlockedSlot[]>(blockedSlots);
   const [submitting, setSubmitting] = useState<boolean>(false);
   const [errorMessage, setErrorMessage] = useState<string>('');
   const [bookingSuccess, setBookingSuccess] = useState<boolean>(false);
+
+  const stepRef = React.useRef(step);
+  const selectedSlotRef = React.useRef(selectedSlot);
+  const bookingSuccessRef = React.useRef(bookingSuccess);
+  const submittingRef = React.useRef(submitting);
+
+  useEffect(() => {
+    stepRef.current = step;
+  }, [step]);
+
+  useEffect(() => {
+    selectedSlotRef.current = selectedSlot;
+  }, [selectedSlot]);
+
+  useEffect(() => {
+    bookingSuccessRef.current = bookingSuccess;
+  }, [bookingSuccess]);
+
+  useEffect(() => {
+    submittingRef.current = submitting;
+  }, [submitting]);
+
+  useEffect(() => {
+    setLiveBlockedSlots(blockedSlots);
+  }, [blockedSlots]);
 
   // Re-scheduling & Existing Appointment State
   const [existingAppointment, setExistingAppointment] = useState<Appointment | null>(null);
@@ -105,33 +133,71 @@ export const BookingModal: React.FC<BookingModalProps> = ({
     }
   }, []);
 
-  // Fetch appointments for selected date & recalculate time slots
+  // Reset selected slot when date or service changes
   useEffect(() => {
-    if (selectedDate && selectedService) {
-      fetchSlotsForDate(selectedDate, selectedService);
-    }
-  }, [selectedDate, selectedService, businessHours, blockedSlots]);
-
-  const fetchSlotsForDate = async (dateStr: string, service: Service) => {
-    setLoadingSlots(true);
-    setErrorMessage('');
     setSelectedSlot(null);
-    try {
-      const apps = await getAppointmentsByDate(dateStr);
-      const slots = getAvailableSlots(
-        dateStr,
-        service.durationMinutes,
-        businessHours,
-        apps,
-        blockedSlots
-      );
-      setAvailableSlots(slots);
-    } catch (err) {
-      console.error('Error fetching slots:', err);
-    } finally {
-      setLoadingSlots(false);
+    setErrorMessage('');
+  }, [selectedDate, selectedService?.id]);
+
+  // Real-time Firestore listener for appointments on selected date & blocked slots
+  useEffect(() => {
+    if (!isOpen || !selectedDate) return;
+
+    setLoadingSlots(true);
+    let firstLoad = true;
+
+    const unsubscribeApps = subscribeAppointmentsByDate(
+      selectedDate,
+      (apps) => {
+        setDateAppointments(apps);
+        if (firstLoad) {
+          firstLoad = false;
+          setLoadingSlots(false);
+        }
+      },
+      (err) => {
+        console.error('Error subscribing to slots:', err);
+        setLoadingSlots(false);
+      }
+    );
+
+    const unsubscribeBlocks = subscribeBlockedSlots((blocks) => {
+      setLiveBlockedSlots(blocks);
+    });
+
+    return () => {
+      unsubscribeApps();
+      unsubscribeBlocks();
+    };
+  }, [isOpen, selectedDate]);
+
+  // Recalculate available slots in real time whenever data changes
+  useEffect(() => {
+    if (!isOpen || !selectedDate || !selectedService) return;
+
+    const slots = getAvailableSlots(
+      selectedDate,
+      selectedService.durationMinutes,
+      businessHours,
+      dateAppointments,
+      liveBlockedSlots
+    );
+    setAvailableSlots(slots);
+
+    const currentSlot = selectedSlotRef.current;
+    if (currentSlot && !bookingSuccessRef.current && !submittingRef.current) {
+      const stillAvailable = slots.some((s) => s.time === currentSlot.time);
+      if (!stillAvailable) {
+        setSelectedSlot(null);
+        if (stepRef.current > 2) {
+          setStep(2);
+        }
+        setErrorMessage(
+          'Desculpe, este horário acabou de ser reservado por outra cliente. Por favor, escolha outro horário disponível.'
+        );
+      }
     }
-  };
+  }, [isOpen, selectedDate, selectedService, businessHours, dateAppointments, liveBlockedSlots]);
 
   if (!isOpen) return null;
 
@@ -164,12 +230,14 @@ export const BookingModal: React.FC<BookingModalProps> = ({
 
       // Filter only upcoming, active appointments strictly in the future for this phone
       const upcomingApps = clientApps.filter((a) => {
-        // Exclude cancelled, denied, rescheduled, or completed appointments
+        const st = (a.status || '').toLowerCase();
+        // Exclude cancelled, denied, rejected, rescheduled, or completed appointments
         if (
-          a.status === 'cancelled' ||
-          a.status === 'denied' ||
-          a.status === 'rescheduled' ||
-          a.status === 'completed'
+          st === 'cancelled' ||
+          st === 'denied' ||
+          st === 'rejected' ||
+          st === 'rescheduled' ||
+          st === 'completed'
         ) {
           return false;
         }
@@ -337,6 +405,7 @@ export const BookingModal: React.FC<BookingModalProps> = ({
     setClientName('');
     setClientWhatsapp('');
     setNotes('');
+    setErrorMessage('');
     onClose();
   };
 
@@ -607,7 +676,10 @@ export const BookingModal: React.FC<BookingModalProps> = ({
                         {availableSlots.map((slot) => (
                           <button
                             key={slot.time}
-                            onClick={() => setSelectedSlot(slot)}
+                            onClick={() => {
+                              setSelectedSlot(slot);
+                              setErrorMessage('');
+                            }}
                             className={`p-3 rounded-sm border text-xs font-semibold transition-all cursor-pointer flex flex-col items-center justify-center ${
                               selectedSlot?.time === slot.time
                                 ? 'bg-[#1A1A1A] text-white border-[#1A1A1A]'

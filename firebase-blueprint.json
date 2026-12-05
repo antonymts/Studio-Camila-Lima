@@ -78,6 +78,18 @@
         "category": { "type": "string" }
       },
       "required": ["imageUrl"]
+    },
+    "dailyLock": {
+      "title": "Daily Slot Lock",
+      "description": "Controle atômico de horários ocupados por data para prevenir agendamentos simultâneos",
+      "type": "object",
+      "properties": {
+        "date": { "type": "string" },
+        "slots": { "type": "object" },
+        "lastAppointmentId": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["date", "slots", "lastAppointmentId", "updatedAt"]
     }
   }
 }

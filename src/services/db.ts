@@ -12,6 +12,7 @@ import {
   orderBy,
   onSnapshot,
   runTransaction,
+  deleteField,
   Timestamp,
 } from 'firebase/firestore';
 import {
@@ -55,6 +56,9 @@ const servicesCollection = collection(db, 'studios', STUDIO_ID, 'services');
 const appointmentsCollection = collection(db, 'studios', STUDIO_ID, 'appointments');
 const blockedSlotsCollection = collection(db, 'studios', STUDIO_ID, 'blockedSlots');
 const galleryCollection = collection(db, 'studios', STUDIO_ID, 'gallery');
+
+const getDailyLockRef = (dateStr: string) =>
+  doc(db, 'studios', STUDIO_ID, 'dailyLocks', dateStr);
 
 // Initial Default Profile Data
 export const defaultProfile: StudioProfile = {
@@ -515,6 +519,26 @@ export async function deleteBlockedSlot(id: string): Promise<void> {
   await deleteBlockedSlotById(id);
 }
 
+export function subscribeBlockedSlots(
+  onUpdate: (slots: BlockedSlot[]) => void,
+  onError?: (error: Error) => void
+): () => void {
+  return onSnapshot(
+    blockedSlotsCollection,
+    (snap) => {
+      const list: BlockedSlot[] = [];
+      snap.forEach((d) => {
+        list.push({ id: d.id, ...d.data() } as BlockedSlot);
+      });
+      onUpdate(list);
+    },
+    (err) => {
+      console.error('[Firestore] Real-time blockedSlots listener error:', err);
+      if (onError) onError(err);
+    }
+  );
+}
+
 // Appointments
 export async function getAppointmentsByDate(dateStr: string): Promise<Appointment[]> {
   const q = query(appointmentsCollection, where('date', '==', dateStr));
@@ -525,6 +549,28 @@ export async function getAppointmentsByDate(dateStr: string): Promise<Appointmen
     list.push({ id: doc.id, ...data } as Appointment);
   });
   return list;
+}
+
+export function subscribeAppointmentsByDate(
+  dateStr: string,
+  onUpdate: (appointments: Appointment[]) => void,
+  onError?: (error: Error) => void
+): () => void {
+  const q = query(appointmentsCollection, where('date', '==', dateStr));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list: Appointment[] = [];
+      snap.forEach((d) => {
+        list.push({ id: d.id, ...d.data() } as Appointment);
+      });
+      onUpdate(list);
+    },
+    (err) => {
+      console.error('[Firestore] Real-time appointments listener error:', err);
+      if (onError) onError(err);
+    }
+  );
 }
 
 export async function getAppointmentsByClientPhone(clientPhone: string): Promise<Appointment[]> {
@@ -583,8 +629,58 @@ export async function getAllAppointments(): Promise<Appointment[]> {
 
 export async function updateAppointmentStatus(id: string, status: AppointmentStatus): Promise<void> {
   try {
-    const ref = doc(db, 'studios', STUDIO_ID, 'appointments', id);
-    await updateDoc(ref, { status });
+    const appRef = doc(db, 'studios', STUDIO_ID, 'appointments', id);
+    await runTransaction(db, async (transaction) => {
+      const appSnap = await transaction.get(appRef);
+      if (!appSnap.exists()) {
+        throw new Error('Agendamento não encontrado.');
+      }
+
+      const appData = appSnap.data() as Appointment;
+      const dailyLockRef = getDailyLockRef(appData.date);
+      const dailyLockSnap = await transaction.get(dailyLockRef);
+      const updatedAt = new Date().toISOString();
+
+      transaction.update(appRef, { status, updatedAt });
+
+      const endTime =
+        appData.endTime ||
+        minutesToTime(timeToMinutes(appData.time) + (appData.durationMinutes || 60));
+
+      if (dailyLockSnap.exists()) {
+        if (isBlockingAppointmentStatus(status)) {
+          transaction.update(dailyLockRef, {
+            [`slots.${id}`]: {
+              time: appData.time,
+              endTime,
+              status,
+              updatedAt,
+            },
+            lastAppointmentId: id,
+            updatedAt,
+          });
+        } else {
+          transaction.update(dailyLockRef, {
+            [`slots.${id}`]: deleteField(),
+            updatedAt,
+          });
+        }
+      } else if (isBlockingAppointmentStatus(status)) {
+        transaction.set(dailyLockRef, {
+          date: appData.date,
+          slots: {
+            [id]: {
+              time: appData.time,
+              endTime,
+              status,
+              updatedAt,
+            },
+          },
+          lastAppointmentId: id,
+          updatedAt,
+        });
+      }
+    });
   } catch (err) {
     console.error('Error updating appointment status:', err);
     throw err;
@@ -597,8 +693,26 @@ export async function deleteAppointmentById(appointmentId: string): Promise<bool
   }
 
   try {
-    const ref = doc(db, 'studios', STUDIO_ID, 'appointments', appointmentId);
-    await deleteDoc(ref);
+    const appRef = doc(db, 'studios', STUDIO_ID, 'appointments', appointmentId);
+    await runTransaction(db, async (transaction) => {
+      const appSnap = await transaction.get(appRef);
+      if (!appSnap.exists()) {
+        return;
+      }
+
+      const appData = appSnap.data() as Appointment;
+      const dailyLockRef = getDailyLockRef(appData.date);
+      const dailyLockSnap = await transaction.get(dailyLockRef);
+
+      transaction.delete(appRef);
+
+      if (dailyLockSnap.exists()) {
+        transaction.update(dailyLockRef, {
+          [`slots.${appointmentId}`]: deleteField(),
+          updatedAt: new Date().toISOString(),
+        });
+      }
+    });
     console.log('[Firestore] Appointment deleted successfully:', appointmentId);
     return true;
   } catch (err) {
@@ -611,65 +725,200 @@ export async function deleteAppointment(id: string): Promise<void> {
   await deleteAppointmentById(id);
 }
 
+class SlotConflictError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'SlotConflictError';
+  }
+}
+
 /**
- * Creates an appointment with race condition checking.
- * Checks whether the slot is still free before writing.
+ * Atomically creates an appointment using a Firestore transaction and a per-date lock document.
+ * Prevents double booking and time overlaps even under simultaneous client requests.
  */
 export async function createAppointmentTransaction(
   appointmentData: Omit<Appointment, 'id' | 'createdAt' | 'status'>
 ): Promise<{ success: boolean; id?: string; error?: string }> {
   try {
     const now = new Date();
-    const expiresAt = new Date(now.getTime() + 15 * 60 * 1000).toISOString(); // 15 min pending window
+    const expiresAt = new Date(now.getTime() + 15 * 60 * 1000).toISOString();
 
-    // Query existing appointments for the date
-    const q = query(appointmentsCollection, where('date', '==', appointmentData.date));
-    const snap = await getDocs(q);
+    const newStart = timeToMinutes(appointmentData.time);
+    const newEnd = appointmentData.endTime
+      ? timeToMinutes(appointmentData.endTime)
+      : newStart + (appointmentData.durationMinutes || 60);
+    const normalizedEndTime = appointmentData.endTime || minutesToTime(newEnd);
 
-    const existingApps: Appointment[] = [];
-    snap.forEach((d) => {
-      existingApps.push({ id: d.id, ...d.data() } as Appointment);
+    // Fetch existing appointments & blocked slots for the date before the transaction
+    // so pre-existing/legacy appointments and manual blocks are also enforced.
+    const [appsSnap, blocksSnap] = await Promise.all([
+      getDocs(query(appointmentsCollection, where('date', '==', appointmentData.date))),
+      getDocs(query(blockedSlotsCollection, where('date', '==', appointmentData.date))),
+    ]);
+
+    const preBlocks: BlockedSlot[] = [];
+    blocksSnap.forEach((d) => {
+      preBlocks.push({ id: d.id, ...d.data() } as BlockedSlot);
     });
 
-    // Check for overlap
-    const newStart = timeToMinutes(appointmentData.time);
-    const newEnd = timeToMinutes(appointmentData.endTime);
-
-    for (const app of existingApps) {
-      if (app.status === 'cancelled') continue;
-
-      // Check if pending and expired
-      if (app.status === 'pending' && app.expiresAt) {
-        if (new Date(app.expiresAt).getTime() < now.getTime()) {
-          continue; // Expired reservation
-        }
-      }
-
-      const existStart = timeToMinutes(app.time);
-      const existEnd = timeToMinutes(app.endTime);
-
-      // Overlap condition: max(newStart, existStart) < min(newEnd, existEnd)
-      if (Math.max(newStart, existStart) < Math.min(newEnd, existEnd)) {
+    // Check manual blocked slots first
+    for (const block of preBlocks) {
+      if (block.fullDay) {
         return {
           success: false,
-          error: 'Desculpe, este horário acabou de ser reservado por outra cliente. Por favor, escolha outro horário disponível.',
+          error: 'Desculpe, esta data está bloqueada para agendamentos. Por favor, escolha outra data disponível.',
         };
+      }
+      if (block.startTime && block.endTime) {
+        const bStart = timeToMinutes(block.startTime);
+        const bEnd = timeToMinutes(block.endTime);
+        if (doTimeIntervalsOverlap(newStart, newEnd, bStart, bEnd)) {
+          return {
+            success: false,
+            error: 'Desculpe, este horário foi bloqueado pela administração. Por favor, escolha outro horário disponível.',
+          };
+        }
       }
     }
 
-    const fullAppointment: Omit<Appointment, 'id'> & { clientWhatsappNorm?: string } = {
-      ...appointmentData,
-      clientWhatsappNorm: normalizePhone(appointmentData.clientWhatsapp),
-      status: 'pending',
-      createdAt: now.toISOString(),
-      expiresAt,
-    };
+    const preAppsMap = new Map<string, Appointment & { updatedAt?: string }>();
+    appsSnap.forEach((d) => {
+      preAppsMap.set(d.id, { id: d.id, ...d.data() } as Appointment & { updatedAt?: string });
+    });
 
-    const docRef = await addDoc(appointmentsCollection, stripUndefined(fullAppointment));
-    return { success: true, id: docRef.id };
+    const dailyLockRef = getDailyLockRef(appointmentData.date);
+    const newAppRef = doc(appointmentsCollection);
+
+    await runTransaction(db, async (transaction) => {
+      const dailyLockSnap = await transaction.get(dailyLockRef);
+      const lockSlots: Record<
+        string,
+        { time: string; endTime?: string; durationMinutes?: number; status: string; updatedAt?: string }
+      > = dailyLockSnap.exists() ? (dailyLockSnap.data()?.slots || {}) : {};
+
+      const occupiedIntervals: Array<{
+        time: string;
+        endTime?: string;
+        durationMinutes?: number;
+      }> = [];
+
+      // 1. Authoritative real-time intervals from the transactional lock document
+      for (const [appId, slot] of Object.entries(lockSlots)) {
+        if (!isBlockingAppointmentStatus(slot.status)) continue;
+
+        // Guard against manual edits in Firebase Console bypassing updateAppointmentStatus
+        const preApp = preAppsMap.get(appId);
+        if (preApp && !isBlockingAppointmentStatus(preApp.status)) {
+          if (!slot.updatedAt || (preApp.updatedAt && preApp.updatedAt >= slot.updatedAt)) {
+            continue;
+          }
+        }
+
+        occupiedIntervals.push({
+          time: slot.time,
+          endTime: slot.endTime,
+          durationMinutes: slot.durationMinutes,
+        });
+      }
+
+      // 2. Include any pre-existing/legacy appointments not yet mirrored in dailyLocks
+      for (const [appId, app] of preAppsMap.entries()) {
+        if (!Object.prototype.hasOwnProperty.call(lockSlots, appId) && isBlockingAppointmentStatus(app.status)) {
+          occupiedIntervals.push({
+            time: app.time,
+            endTime: app.endTime,
+            durationMinutes: app.durationMinutes,
+          });
+        }
+      }
+
+      // 3. Enforce strict interval overlap check inside the atomic transaction
+      for (const interval of occupiedIntervals) {
+        const { start: existStart, end: existEnd } = getAppointmentMinutesRange(interval);
+        if (doTimeIntervalsOverlap(newStart, newEnd, existStart, existEnd)) {
+          throw new SlotConflictError(
+            'Desculpe, este horário acabou de ser reservado por outra cliente. Por favor, escolha outro horário disponível.'
+          );
+        }
+      }
+
+      const createdAtIso = now.toISOString();
+      const fullAppointment: Omit<Appointment, 'id'> & { clientWhatsappNorm?: string } = {
+        ...appointmentData,
+        endTime: normalizedEndTime,
+        clientWhatsappNorm: normalizePhone(appointmentData.clientWhatsapp),
+        status: 'pending',
+        createdAt: createdAtIso,
+        expiresAt,
+      };
+
+      const lockEntry = {
+        time: appointmentData.time,
+        endTime: normalizedEndTime,
+        status: 'pending',
+      };
+
+      transaction.set(newAppRef, stripUndefined(fullAppointment));
+
+      if (!dailyLockSnap.exists()) {
+        transaction.set(dailyLockRef, {
+          date: appointmentData.date,
+          slots: {
+            [newAppRef.id]: lockEntry,
+          },
+          lastAppointmentId: newAppRef.id,
+          updatedAt: createdAtIso,
+        });
+      } else {
+        transaction.update(dailyLockRef, {
+          [`slots.${newAppRef.id}`]: lockEntry,
+          lastAppointmentId: newAppRef.id,
+          updatedAt: createdAtIso,
+        });
+      }
+    });
+
+    return { success: true, id: newAppRef.id };
   } catch (err: any) {
-    return { success: false, error: err.message || 'Erro ao agendar horário.' };
+    if (err instanceof SlotConflictError) {
+      return { success: false, error: err.message };
+    }
+    return { success: false, error: err?.message || 'Erro ao agendar horário.' };
   }
+}
+
+// Unified status & overlap helpers
+const NON_BLOCKING_APPOINTMENT_STATUSES = new Set([
+  'cancelled',
+  'denied',
+  'rejected',
+  'rescheduled',
+]);
+
+export function isBlockingAppointmentStatus(status?: string): boolean {
+  if (!status) return false;
+  return !NON_BLOCKING_APPOINTMENT_STATUSES.has(status.toLowerCase());
+}
+
+export function doTimeIntervalsOverlap(
+  startA: number,
+  endA: number,
+  startB: number,
+  endB: number
+): boolean {
+  return Math.max(startA, startB) < Math.min(endA, endB);
+}
+
+export function getAppointmentMinutesRange(app: {
+  time: string;
+  endTime?: string;
+  durationMinutes?: number;
+}): { start: number; end: number } {
+  const start = timeToMinutes(app.time);
+  const end = app.endTime
+    ? timeToMinutes(app.endTime)
+    : start + (app.durationMinutes || 60);
+  return { start, end };
 }
 
 // Helper time converters and phone normalizer

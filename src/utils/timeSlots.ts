@@ -1,5 +1,11 @@
 import { BusinessHours, Appointment, BlockedSlot, DaySchedule } from '../types';
-import { timeToMinutes, minutesToTime } from '../services/db';
+import {
+  timeToMinutes,
+  minutesToTime,
+  isBlockingAppointmentStatus,
+  doTimeIntervalsOverlap,
+  getAppointmentMinutesRange,
+} from '../services/db';
 
 export interface TimeSlot {
   time: string; // HH:mm
@@ -54,16 +60,12 @@ export function getAvailableSlots(
   // Filter blocked slots for this date
   const dayBlocks = blockedSlots.filter((b) => b.date === dateStr && !b.fullDay);
 
-  // Filter active appointments for this date
+  // Filter active blocking appointments for this date
+  // PENDING, WAITING_DEPOSIT, CONFIRMED, and COMPLETED remain occupied;
+  // DENIED / REJECTED, CANCELLED, and RESCHEDULED free the slot.
   const dayApps = existingAppointments.filter((app) => {
-    if (app.date !== dateStr || app.status === 'cancelled') return false;
-    // Check if expired pending
-    if (app.status === 'pending' && app.expiresAt) {
-      if (new Date(app.expiresAt).getTime() < now.getTime()) {
-        return false; // Expired reservation
-      }
-    }
-    return true;
+    if (app.date !== dateStr) return false;
+    return isBlockingAppointmentStatus(app.status);
   });
 
   const slots: TimeSlot[] = [];
@@ -80,8 +82,7 @@ export function getAvailableSlots(
 
     // 2. Check overlap with lunch break
     if (breakStartMins !== null && breakEndMins !== null) {
-      // Overlap condition: max(slotStart, breakStart) < min(slotEnd, breakEnd)
-      if (Math.max(slotStart, breakStartMins) < Math.min(slotEnd, breakEndMins)) {
+      if (doTimeIntervalsOverlap(slotStart, slotEnd, breakStartMins, breakEndMins)) {
         continue;
       }
     }
@@ -92,7 +93,7 @@ export function getAvailableSlots(
       if (block.startTime && block.endTime) {
         const bStart = timeToMinutes(block.startTime);
         const bEnd = timeToMinutes(block.endTime);
-        if (Math.max(slotStart, bStart) < Math.min(slotEnd, bEnd)) {
+        if (doTimeIntervalsOverlap(slotStart, slotEnd, bStart, bEnd)) {
           isBlocked = true;
           break;
         }
@@ -103,10 +104,8 @@ export function getAvailableSlots(
     // 4. Check overlap with existing active appointments
     let hasConflict = false;
     for (const app of dayApps) {
-      const appStart = timeToMinutes(app.time);
-      const appEnd = timeToMinutes(app.endTime);
-
-      if (Math.max(slotStart, appStart) < Math.min(slotEnd, appEnd)) {
+      const { start: appStart, end: appEnd } = getAppointmentMinutesRange(app);
+      if (doTimeIntervalsOverlap(slotStart, slotEnd, appStart, appEnd)) {
         hasConflict = true;
         break;
       }
