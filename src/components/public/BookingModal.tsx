@@ -88,8 +88,10 @@ export const BookingModal: React.FC<BookingModalProps> = ({
     setLiveBlockedSlots(blockedSlots);
   }, [blockedSlots]);
 
-  // Re-scheduling & Existing Appointment State
-  const [existingAppointment, setExistingAppointment] = useState<Appointment | null>(null);
+  // Re-scheduling & Existing Appointments State (separated from New Booking)
+  const [upcomingAppointments, setUpcomingAppointments] = useState<Appointment[]>([]);
+  const [rescheduleTarget, setRescheduleTarget] = useState<Appointment | null>(null);
+  const [bookingMode, setBookingMode] = useState<'new' | 'reschedule'>('new');
   const [showExistingAlert, setShowExistingAlert] = useState<boolean>(false);
   const [blocked12Hours, setBlocked12Hours] = useState<boolean>(false);
   const [checkingExisting, setCheckingExisting] = useState<boolean>(false);
@@ -223,6 +225,8 @@ export const BookingModal: React.FC<BookingModalProps> = ({
     setErrorMessage('');
     setShowExistingAlert(false);
     setBlocked12Hours(false);
+    setRescheduleTarget(null);
+    setBookingMode('new');
 
     try {
       const clientApps = await getAppointmentsByClientPhone(clientWhatsapp);
@@ -261,31 +265,43 @@ export const BookingModal: React.FC<BookingModalProps> = ({
           return timeA - timeB;
         });
 
-        const activeMatch = upcomingApps[0];
-        setExistingAppointment(activeMatch);
+        setUpcomingAppointments(upcomingApps);
         setShowExistingAlert(true);
       } else {
-        setExistingAppointment(null);
+        setUpcomingAppointments([]);
         setStep(4);
       }
     } catch (err) {
       console.error('Error checking existing appointment:', err);
+      setUpcomingAppointments([]);
       setStep(4);
     } finally {
       setCheckingExisting(false);
     }
   };
 
-  const handleProceedWithReschedule = () => {
-    if (!existingAppointment) return;
+  // Independent Flow 1: Proceed with a brand-new independent appointment (never touches existing ones or 12h rule)
+  const handleContinueNewBooking = () => {
+    setBookingMode('new');
+    setRescheduleTarget(null);
+    setBlocked12Hours(false);
+    setShowExistingAlert(false);
+    setStep(4);
+  };
+
+  // Independent Flow 2: Explicitly reschedule a chosen existing appointment (keeps 12-hour rule)
+  const handleProceedWithReschedule = (targetApp: Appointment) => {
+    setRescheduleTarget(targetApp);
 
     // Calculate difference in hours from appointment in America/Maceio (UTC-3)
-    const diffHours = getAppointmentDiffHours(existingAppointment);
+    const diffHours = getAppointmentDiffHours(targetApp);
 
     // If appointment is in the future and less than 12 hours away, block rescheduling
     if (diffHours > 0 && diffHours < 12) {
       setBlocked12Hours(true);
     } else {
+      setBlocked12Hours(false);
+      setBookingMode('reschedule');
       setShowExistingAlert(false);
       setStep(4);
     }
@@ -338,10 +354,10 @@ export const BookingModal: React.FC<BookingModalProps> = ({
         }).catch((err) => console.warn('Email notification notice:', err));
       }
 
-      // If this was a rescheduling of an existing appointment, mark old as 'rescheduled'
-      if (existingAppointment) {
+      // Only mark the previous appointment as 'rescheduled' when explicitly in reschedule mode
+      if (bookingMode === 'reschedule' && rescheduleTarget) {
         try {
-          await updateAppointmentStatus(existingAppointment.id, 'rescheduled');
+          await updateAppointmentStatus(rescheduleTarget.id, 'rescheduled');
         } catch (err) {
           console.error('Error updating status of old appointment:', err);
         }
@@ -406,6 +422,11 @@ export const BookingModal: React.FC<BookingModalProps> = ({
     setClientWhatsapp('');
     setNotes('');
     setErrorMessage('');
+    setUpcomingAppointments([]);
+    setRescheduleTarget(null);
+    setBookingMode('new');
+    setShowExistingAlert(false);
+    setBlocked12Hours(false);
     onClose();
   };
 
@@ -718,30 +739,61 @@ export const BookingModal: React.FC<BookingModalProps> = ({
               {/* STEP 3: CLIENT IDENTIFICATION */}
               {step === 3 && (
                 <div className="space-y-4">
-                  {/* Alert if client has a recent active appointment */}
-                  {showExistingAlert && existingAppointment && (
+                  {/* Informative alert when client already has future appointments */}
+                  {showExistingAlert && upcomingAppointments.length > 0 && (
                     <div className="bg-[#FAF7F2] border border-[#C2A482] p-4 rounded-sm space-y-3">
                       <div className="flex items-start gap-2.5">
                         <AlertCircle className="w-5 h-5 text-[#C2A482] shrink-0 mt-0.5" />
-                        <div>
+                        <div className="w-full">
                           <h5 className="font-serif italic font-bold text-sm text-[#1A1A1A]">
-                            Você já possui um agendamento recente!
+                            Você já possui um agendamento!
                           </h5>
-                          <p className="text-xs opacity-80 mt-1">
-                            Encontramos um agendamento em andamento para este WhatsApp:
+                          <p className="text-xs opacity-85 mt-1 leading-relaxed">
+                            Identificamos que você já tem um horário marcado conosco. Se desejar, pode continuar e reservar um novo horário para sua próxima aplicação ou manutenção. 💖
                           </p>
-                          <div className="bg-white p-3 rounded border border-[#E5E1DA] my-2 text-xs space-y-1 font-medium">
-                            <p>💅 <span className="font-bold">{existingAppointment.serviceTitle}</span></p>
-                            <p>📅 Data: <span className="font-bold">{formatDateBR(existingAppointment.date)}</span> às <span className="font-bold">{existingAppointment.time}</span></p>
-                            <p>Status: <span className="uppercase text-[10px] font-bold bg-amber-100 text-amber-900 px-2 py-0.5 rounded-full">{existingAppointment.status}</span></p>
+
+                          <div className="space-y-2 my-3 max-h-44 overflow-y-auto pr-1">
+                            {upcomingAppointments.map((app) => {
+                              const statusLabel =
+                                app.status === 'confirmed'
+                                  ? 'Confirmado'
+                                  : app.status === 'waiting_deposit'
+                                  ? 'Aguardando sinal'
+                                  : 'Pendente';
+                              return (
+                                <div
+                                  key={app.id}
+                                  className="bg-white p-3 rounded border border-[#E5E1DA] text-xs space-y-1.5 font-medium"
+                                >
+                                  <div className="flex items-start justify-between gap-2">
+                                    <div>
+                                      <p>💅 <span className="font-bold">{app.serviceTitle}</span></p>
+                                      <p>
+                                        📅 Data: <span className="font-bold">{formatDateBR(app.date)}</span> às{' '}
+                                        <span className="font-bold">{app.time}</span>
+                                      </p>
+                                    </div>
+                                    <span className="uppercase text-[10px] font-bold bg-amber-100 text-amber-900 px-2 py-0.5 rounded-full shrink-0">
+                                      {statusLabel}
+                                    </span>
+                                  </div>
+                                  <div className="pt-1 border-t border-[#E5E1DA]/60 flex justify-end">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleProceedWithReschedule(app)}
+                                      className="text-[11px] font-semibold text-[#1A1A1A]/75 hover:text-[#C2A482] underline underline-offset-2 cursor-pointer"
+                                    >
+                                      Reagendar este horário
+                                    </button>
+                                  </div>
+                                </div>
+                              );
+                            })}
                           </div>
-                          <p className="text-xs font-semibold text-[#1A1A1A] mt-2">
-                            Deseja cancelar esta operação ou continuar com o reagendamento para uma nova data?
-                          </p>
                         </div>
                       </div>
 
-                      {blocked12Hours ? (
+                      {blocked12Hours && rescheduleTarget && (
                         <div className="bg-rose-50 border border-rose-200 p-3 rounded-sm text-xs text-rose-900 space-y-2 mt-2">
                           <p className="font-bold">⚠️ Reagendamento não permitido pelo sistema:</p>
                           <p className="leading-relaxed">
@@ -751,7 +803,7 @@ export const BookingModal: React.FC<BookingModalProps> = ({
                             type="button"
                             onClick={() => {
                               const text = encodeURIComponent(
-                                `Olá, Camila! Preciso falar sobre meu agendamento de ${existingAppointment.serviceTitle} do dia ${formatDateBR(existingAppointment.date)} às ${existingAppointment.time}.`
+                                `Olá, Camila! Preciso falar sobre meu agendamento de ${rescheduleTarget.serviceTitle} do dia ${formatDateBR(rescheduleTarget.date)} às ${rescheduleTarget.time}.`
                               );
                               window.open(`https://wa.me/${profile.whatsapp}?text=${text}`, '_blank');
                             }}
@@ -761,24 +813,29 @@ export const BookingModal: React.FC<BookingModalProps> = ({
                             <span>Falar com o Studio pelo WhatsApp</span>
                           </button>
                         </div>
-                      ) : (
-                        <div className="flex flex-col sm:flex-row items-center gap-2 pt-2 border-t border-[#E5E1DA]">
-                          <button
-                            type="button"
-                            onClick={handleResetModal}
-                            className="w-full sm:w-1/2 py-2.5 border border-[#E5E1DA] bg-white text-[#1A1A1A] text-xs uppercase tracking-wider font-semibold hover:border-rose-300 transition-colors"
-                          >
-                            Cancelar
-                          </button>
-                          <button
-                            type="button"
-                            onClick={handleProceedWithReschedule}
-                            className="w-full sm:w-1/2 py-2.5 bg-[#1A1A1A] text-white text-xs uppercase tracking-wider font-bold hover:bg-[#C2A482] transition-colors"
-                          >
-                            Continuar Reagendamento
-                          </button>
-                        </div>
                       )}
+
+                      <div className="flex flex-col sm:flex-row items-center gap-2 pt-2 border-t border-[#E5E1DA]">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowExistingAlert(false);
+                            setBlocked12Hours(false);
+                            setRescheduleTarget(null);
+                          }}
+                          className="w-full sm:w-1/3 py-2.5 border border-[#E5E1DA] bg-white text-[#1A1A1A] text-xs uppercase tracking-wider font-semibold hover:border-[#C2A482] transition-colors cursor-pointer"
+                        >
+                          Voltar
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleContinueNewBooking}
+                          className="w-full sm:w-2/3 py-2.5 bg-[#1A1A1A] text-white text-xs uppercase tracking-wider font-bold hover:bg-[#C2A482] transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
+                        >
+                          <span>Continuar Novo Agendamento</span>
+                          <ArrowRight className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
                     </div>
                   )}
 
@@ -870,8 +927,25 @@ export const BookingModal: React.FC<BookingModalProps> = ({
               {step === 4 && (
                 <div className="space-y-5">
                   <h4 className="font-serif italic text-[#1A1A1A] text-base font-light">
-                    Revise as informações da sua solicitação:
+                    {bookingMode === 'reschedule'
+                      ? 'Revise as informações do seu reagendamento:'
+                      : 'Revise as informações da sua solicitação:'}
                   </h4>
+
+                  {bookingMode === 'reschedule' && rescheduleTarget && (
+                    <div className="p-3 rounded-sm bg-[#FAF7F2] border border-[#C2A482]/60 text-xs text-[#1A1A1A] flex items-center justify-between gap-2">
+                      <span>
+                        Reagendando: <strong>{rescheduleTarget.serviceTitle}</strong> ({formatDateBR(rescheduleTarget.date)} às {rescheduleTarget.time})
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleContinueNewBooking}
+                        className="text-[11px] font-bold underline text-[#C2A482] shrink-0 cursor-pointer"
+                      >
+                        Fazer como novo
+                      </button>
+                    </div>
+                  )}
 
                   <div className="bg-[#FAF7F2] border border-[#E5E1DA] rounded-sm p-4 space-y-2.5 text-xs text-[#1A1A1A]">
                     <div className="flex justify-between border-b border-[#E5E1DA] pb-2">
@@ -951,7 +1025,10 @@ export const BookingModal: React.FC<BookingModalProps> = ({
 
                   <div className="flex items-center gap-3 pt-2">
                     <button
-                      onClick={() => setStep(3)}
+                      onClick={() => {
+                        setShowExistingAlert(false);
+                        setStep(3);
+                      }}
                       className="px-4 py-3 border border-[#E5E1DA] text-[#1A1A1A] text-xs uppercase tracking-wider font-semibold hover:border-[#C2A482]"
                     >
                       Voltar
